@@ -1,0 +1,359 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  OpenSearch MCP server (opensearch-mcp-server-py) on Amazon Bedrock AgentCore Runtime
+  for a public-endpoint OpenSearch Service domain. Inbound auth: Cognito OAuth
+  (client_credentials). Outbound auth: SigV4 with the execution role.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Required}
+        Parameters: [OpenSearchEndpoint]
+      - Label: {default: Optional}
+        Parameters: [OpenSearchDomainName, AgentName, OpenSearchRegion, McpServerVersion, AllowWrite]
+    ParameterLabels:
+      OpenSearchEndpoint: {default: OpenSearch domain endpoint}
+      OpenSearchDomainName: {default: OpenSearch domain name}
+      AgentName: {default: MCP server name}
+      OpenSearchRegion: {default: OpenSearch Region}
+      McpServerVersion: {default: opensearch-mcp-server-py version}
+      AllowWrite: {default: Allow write operations}
+
+Parameters:
+  OpenSearchEndpoint:
+    Type: String
+    Description: Public endpoint of the OpenSearch Service domain, for example https://search-my-domain-abc123.us-east-1.es.amazonaws.com
+    AllowedPattern: '^https://[A-Za-z0-9.-]+$'
+    ConstraintDescription: Must start with https:// and contain only the host name (no path, no trailing slash).
+  OpenSearchDomainName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z][a-z0-9-]{2,27}$'
+    Description: Name of the OpenSearch domain (not the endpoint). Limits the IAM permissions of the MCP server to this domain. Leave blank to allow read requests to every domain in this account and Region.
+  AgentName:
+    Type: String
+    Default: opensearch_mcp_server
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,34}$'
+    Description: Letters, digits and underscores only, at most 35 characters.
+  OpenSearchRegion:
+    Type: String
+    Default: ''
+    Description: Region of the OpenSearch domain. Leave blank to use the Region of this stack.
+  McpServerVersion:
+    Type: String
+    Default: 0.12.0
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    Description: Version of opensearch-mcp-server-py installed from PyPI. 0.12.0 is the tested version.
+  AllowWrite:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Keep false to disable tools and API calls that modify the cluster.
+
+Conditions:
+  UseStackRegion: !Equals [!Ref OpenSearchRegion, '']
+  AnyDomain: !Equals [!Ref OpenSearchDomainName, '']
+
+Resources:
+  # ---------- Container image: built in CodeBuild, stored in ECR ----------
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      EmptyOnDelete: true
+      ImageScanningConfiguration: {ScanOnPush: true}
+
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*'
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt Repository.Arn
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts: {Type: NO_ARTIFACTS}
+      TimeoutInMinutes: 15
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-aarch64-standard:3.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REPO_URI, Value: !GetAtt Repository.RepositoryUri}
+          - {Name: REGISTRY, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}'}
+          - {Name: MCP_VERSION, Value: !Ref McpServerVersion}
+          - {Name: IMAGE_TAG, Value: !Ref McpServerVersion}
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+            build:
+              commands:
+                - mkdir image && cd image
+                - |
+                  cat > server.py <<'PY'
+                  import asyncio
+                  from mcp_server_opensearch import streaming_server
+
+                  # AgentCore MCP contract: 0.0.0.0:8000, path /mcp, stateless streamable HTTP
+                  if __name__ == "__main__":
+                      asyncio.run(streaming_server.serve(host="0.0.0.0", port=8000, stateless=True))
+                  PY
+                - |
+                  cat > Dockerfile <<DOCKER
+                  FROM public.ecr.aws/docker/library/python:3.12-slim
+                  RUN pip install --no-cache-dir opensearch-mcp-server-py==${MCP_VERSION}
+                  WORKDIR /app
+                  COPY server.py .
+                  RUN useradd -u 1000 -m app
+                  USER app
+                  EXPOSE 8000
+                  CMD ["python", "server.py"]
+                  DOCKER
+                - docker build --platform linux/arm64 -t "$REPO_URI:$IMAGE_TAG" .
+                - docker push "$REPO_URI:$IMAGE_TAG"
+
+  BuildFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: run-build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt BuildProject.Arn
+
+  BuildFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 900
+      Role: !GetAtt BuildFunctionRole.Arn
+      Code:
+        ZipFile: |
+          import time
+          import boto3
+          import cfnresponse
+
+          cb = boto3.client('codebuild')
+
+          def handler(event, context):
+              props = event['ResourceProperties']
+              pid = event.get('PhysicalResourceId', 'image-build')
+              try:
+                  if event['RequestType'] == 'Delete':
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, pid)
+                      return
+                  tag = props['ImageTag']
+                  build_id = cb.start_build(
+                      projectName=props['ProjectName'],
+                      environmentVariablesOverride=[
+                          {'name': 'MCP_VERSION', 'value': props['McpServerVersion'], 'type': 'PLAINTEXT'},
+                          {'name': 'IMAGE_TAG', 'value': tag, 'type': 'PLAINTEXT'},
+                      ],
+                  )['build']['id']
+                  while True:
+                      status = cb.batch_get_builds(ids=[build_id])['builds'][0]['buildStatus']
+                      if status == 'SUCCEEDED':
+                          break
+                      if status != 'IN_PROGRESS':
+                          raise RuntimeError(f'CodeBuild {build_id} ended with status {status}')
+                      if context.get_remaining_time_in_millis() < 30000:
+                          raise RuntimeError(f'CodeBuild {build_id} did not finish in time')
+                      time.sleep(10)
+                  uri = f"{props['RepositoryUri']}:{tag}"
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {'ImageUri': uri}, uri)
+              except Exception as exc:  # report every failure to CloudFormation
+                  print(f'ERROR: {exc}')
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, pid, reason=str(exc))
+
+  ImageBuild:
+    Type: Custom::ImageBuild
+    Properties:
+      ServiceToken: !GetAtt BuildFunction.Arn
+      ProjectName: !Ref BuildProject
+      RepositoryUri: !GetAtt Repository.RepositoryUri
+      McpServerVersion: !Ref McpServerVersion
+      ImageTag: !Ref McpServerVersion
+
+  # ---------- Inbound auth: Cognito OAuth (client_credentials) ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub
+        - '${AgentName}-${Suffix}'
+        - Suffix: !Select [4, !Split ['-', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub
+        - 'opensearch-mcp-${Suffix}'
+        - Suffix: !Select [4, !Split ['-', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+
+  ResourceServer:
+    Type: AWS::Cognito::UserPoolResourceServer
+    Properties:
+      UserPoolId: !Ref UserPool
+      Identifier: !Ref AgentName
+      Name: !Sub '${AgentName} resource server'
+      Scopes:
+        - {ScopeName: invoke, ScopeDescription: Invoke the MCP server}
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: ResourceServer
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${AgentName}-client'
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [client_credentials]
+      AllowedOAuthScopes: [!Sub '${AgentName}/invoke']
+      SupportedIdentityProviders: [COGNITO]
+
+  # ---------- AgentCore Runtime ----------
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnLike: {'aws:SourceArn': !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*'}
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*'
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*'
+              - Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: '*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: {'cloudwatch:namespace': bedrock-agentcore}
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
+                  - !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AgentName}_*'
+              # Read-style HTTP verbs on the OpenSearch domain. For a domain in the same
+              # account this is enough on its own unless the domain uses fine-grained
+              # access control, which additionally needs a role mapping.
+              - Effect: Allow
+                Action: [es:ESHttpGet, es:ESHttpHead, es:ESHttpPost]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:es:${Region}:${AWS::AccountId}:domain/${Domain}'
+                  - Region: !If [UseStackRegion, !Ref 'AWS::Region', !Ref OpenSearchRegion]
+                    Domain: !If [AnyDomain, '*', !Sub '${OpenSearchDomainName}/*']
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Sub
+        - '${AgentName}_${Suffix}'
+        - Suffix: !Select [4, !Split ['-', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+      Description: !Sub 'opensearch-mcp-server-py ${McpServerVersion}'
+      RoleArn: !GetAtt ExecutionRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !GetAtt ImageBuild.ImageUri
+      ProtocolConfiguration: MCP
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${UserPool}/.well-known/openid-configuration'
+          AllowedClients: [!Ref UserPoolClient]
+      EnvironmentVariables:
+        OPENSEARCH_URL: !Ref OpenSearchEndpoint
+        AWS_REGION: !If [UseStackRegion, !Ref 'AWS::Region', !Ref OpenSearchRegion]
+        AWS_OPENSEARCH_SERVERLESS: 'false'
+        OPENSEARCH_SETTINGS_ALLOW_WRITE: !Ref AllowWrite
+
+Outputs:
+  MCPServerEndpoint:
+    Description: MCP server URL (streamable HTTP). Send the OAuth access token as a Bearer token.
+    Value: !Sub
+      - 'https://bedrock-agentcore.${AWS::Region}.${AWS::URLSuffix}/runtimes/${EncodedArn}/invocations?qualifier=DEFAULT'
+      - EncodedArn: !Join ['%2F', !Split ['/', !Join ['%3A', !Split [':', !GetAtt Runtime.AgentRuntimeArn]]]]
+  TokenEndpoint:
+    Description: OAuth token endpoint (grant_type=client_credentials)
+    Value: !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/token'
+  ClientId:
+    Description: OAuth client ID
+    Value: !Ref UserPoolClient
+  UserPoolId:
+    Description: Cognito user pool that holds the OAuth client
+    Value: !Ref UserPool
+  GetClientSecretCommand:
+    Description: AWS CLI command that prints the OAuth client secret
+    Value: !Sub 'aws cognito-idp describe-user-pool-client --region ${AWS::Region} --user-pool-id ${UserPool} --client-id ${UserPoolClient} --query UserPoolClient.ClientSecret --output text'
+  ExecutionRoleArn:
+    Description: Map this role to an OpenSearch role (fine-grained access control) or allow it in the domain access policy
+    Value: !GetAtt ExecutionRole.Arn
+  AgentRuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
